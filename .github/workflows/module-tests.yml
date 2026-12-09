@@ -1,0 +1,353 @@
+name: Module Tests (Actions)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [develop, main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: module-tests-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  REPO: ${{ github.event.repository.name }}
+  OWNER: ${{ github.repository_owner }}
+  COMMIT_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+  COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  MODULE_MAIN_BRANCH: ${{ github.event.repository.default_branch }}
+  STATUS_CONTEXT: ${{ vars.MODULE_TESTS_CONTEXT || 'Module Tests (Actions)' }}
+  BBDD_SID: etendo
+  BBDD_PORT: '5432'
+  BBDD_SYSTEMUSER: postgres
+  BBDD_SYSTEMPASS: syspass
+  BBDD_USER: tad
+  BBDD_PASSWORD: tad
+  TOMCAT_VERSION: 9.0.98
+  SONAR_SCANNER_VERSION: 5.0.1.3006
+
+jobs:
+  start:
+    name: Start
+    if: >-
+      github.event.action != 'closed' &&
+      !(github.event_name == 'pull_request' && contains(fromJSON('["develop","main","master"]'), github.head_ref))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pending status
+        env:
+          GH_TOKEN: ${{ secrets.ETENDOBOT_TOKEN || github.token }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${COMMIT_SHA}" \
+            -f state=pending -f context="$STATUS_CONTEXT" -f description="Running Module Tests" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >/dev/null
+
+  python:
+    name: Python tests
+    needs: start
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY || 'testKey' }}
+      GOOGLE_API_KEY: '123'
+      LANGCHAIN_TRACING_V2: 'FALSE'
+      LANGCHAIN_PROJECT: TestFuncCop(Actions)
+      COPILOT_PROXY_URL: https://llm.etendo.software
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: _module
+          ref: ${{ env.COMMIT_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install uv and system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libzbar0
+          python -m pip install -q uv
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('_module/requirements.txt', '_module/tools_deps.toml') }}
+          restore-keys: uv-${{ runner.os }}-
+
+      - name: Clone copilot
+        env:
+          CLONE_CORE: 'false'
+          CLONE_EXTRAS: 'false'
+          MODULE_DIR: _module
+        run: |
+          bash _module/.github/scripts/module-tests/clone.sh
+          mv _module "etendo_core/modules/${REPO}"
+
+      - name: Run Python tests
+        run: bash "etendo_core/modules/${REPO}/.github/scripts/module-tests/python-tests.sh"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-coverage
+          path: etendo_core/modules/com.etendoerp.copilot/tests/coverage.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  java:
+    name: Java tests
+    needs: start
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      build: ${{ steps.install.outcome }}
+      schema: ${{ steps.schema.outcome }}
+      tests: ${{ steps.tests.outcome }}
+      has_tests: ${{ steps.layout.outputs.has_tests }}
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: syspass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: _module
+          ref: ${{ env.COMMIT_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Clone core and modules
+        id: layout
+        env:
+          MODULE_DIR: _module
+        run: |
+          bash _module/.github/scripts/module-tests/clone.sh
+          mv _module "etendo_core/modules/${REPO}"
+          if [ -d "etendo_core/modules/${REPO}/src-test" ]; then has=true; else has=false; fi
+          echo "has_tests=$has" >> "$GITHUB_OUTPUT"
+          { echo '### Stack'; echo '```'; column -t -s $'\t' stack.tsv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('etendo_core/build.gradle', 'etendo_core/gradle/wrapper/gradle-wrapper.properties', 'etendo_core/modules/*/build.gradle') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Tomcat
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/tomcat/tomcat-9/v${TOMCAT_VERSION}/bin/apache-tomcat-${TOMCAT_VERSION}.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "CATALINA_HOME=$RUNNER_TEMP/apache-tomcat-${TOMCAT_VERSION}" >> "$GITHUB_ENV"
+          echo "CATALINA_BASE=$RUNNER_TEMP/apache-tomcat-${TOMCAT_VERSION}" >> "$GITHUB_ENV"
+
+      - name: gradle.properties
+        working-directory: etendo_core
+        env:
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          PACKAGES_USER: ${{ secrets.ETENDO_PACKAGES_TOKEN && github.actor || 'etendobot' }}
+          PACKAGES_TOKEN: ${{ secrets.ETENDO_PACKAGES_TOKEN || secrets.ETENDOBOT_TOKEN }}
+        run: |
+          cat > gradle.properties <<EOF
+          context.name=etendo
+          bbdd.sid=${BBDD_SID}
+          bbdd.port=${BBDD_PORT}
+          bbdd.systemUser=${BBDD_SYSTEMUSER}
+          bbdd.systemPassword=${BBDD_SYSTEMPASS}
+          bbdd.user=${BBDD_USER}
+          bbdd.password=${BBDD_PASSWORD}
+          nexusUser=${NEXUS_USER}
+          nexusPassword=${NEXUS_PASSWORD}
+          githubUser=${PACKAGES_USER}
+          githubToken=${PACKAGES_TOKEN}
+          allow.root=true
+          ETENDO_HOST=http://localhost:8080/etendo
+          ETENDO_HOST_DOCKER=http://localhost:8080/etendo
+          COPILOT_PORT=5005
+          COPILOT_HOST=localhost
+          OPENAI_API_KEY=testKey
+          copilot.proxy.url=https://llm.etendo.software
+          org.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
+          java.version=11
+          EOF
+
+      - name: Install Etendo
+        id: install
+        working-directory: etendo_core
+        run: |
+          ./gradlew prepareConfig --info
+          ./gradlew setup --info
+          ./gradlew expandModules --info
+          ./gradlew install --info
+          ./gradlew smartbuild --info
+
+      - name: Code and schema verification
+        id: schema
+        continue-on-error: true
+        env:
+          MODULE_DIR: etendo_core/modules/${{ github.event.repository.name }}
+        run: bash "etendo_core/modules/${REPO}/.github/scripts/module-tests/schema-check.sh"
+
+      - name: Java tests
+        id: tests
+        if: steps.layout.outputs.has_tests == 'true' && steps.schema.outcome == 'success'
+        continue-on-error: true
+        working-directory: etendo_core
+        run: |
+          "$CATALINA_HOME/bin/catalina.sh" start
+          sleep 60
+          status=0
+          ./gradlew test --tests "${REPO}.*" --info || status=$?
+          ./gradlew jacocoRootReport --info || true
+          "$CATALINA_HOME/bin/catalina.sh" stop || true
+          exit "$status"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.tests.outcome != 'skipped'
+        with:
+          name: java-reports
+          path: |
+            etendo_core/build/reports/jacoco/jacocoRootReport/jacocoRootReport.xml
+            etendo_core/build/reports/tests/test/
+            etendo_core/build/spock-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sonar:
+    name: Sonar
+    needs: [python, java]
+    if: >-
+      needs.python.result == 'success' && needs.java.outputs.build == 'success' &&
+      needs.java.outputs.schema == 'success' && needs.java.outputs.tests != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      scan: ${{ steps.scan.outcome }}
+      coverage: ${{ steps.compare.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: etendo_core/modules/${{ github.event.repository.name }}
+          ref: ${{ env.COMMIT_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-coverage
+          path: etendo_core/modules/com.etendoerp.copilot/tests
+        continue-on-error: true
+
+      - uses: actions/download-artifact@v4
+        if: needs.java.outputs.tests == 'success'
+        with:
+          name: java-reports
+          path: etendo_core/build/reports-download
+        continue-on-error: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Sonar scan
+        id: scan
+        working-directory: etendo_core/modules/${{ github.event.repository.name }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/scanner.zip" "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_SCANNER_VERSION}-linux.zip"
+          unzip -q "$RUNNER_TEMP/scanner.zip" -d "$RUNNER_TEMP"
+          key="$(grep '^sonar.projectKey' sonar-project.properties | cut -d '=' -f2 | tr -d '[:space:]')"
+          echo "PROJECT_KEY=$key" >> "$GITHUB_ENV"
+          sources=()
+          [ -d tools ] && sources+=(./tools)
+          [ "$REPO" = "com.etendoerp.copilot" ] && sources+=(./copilot)
+          pkg="src/${REPO//.//}"
+          [ -d "$pkg" ] && sources+=("./$pkg")
+          src="$(IFS=,; echo "${sources[*]}")"
+          extra=()
+          jacoco="$GITHUB_WORKSPACE/etendo_core/build/reports-download/reports/jacoco/jacocoRootReport/jacocoRootReport.xml"
+          if [ -f "$jacoco" ]; then
+            extra+=(-Dsonar.java.coveragePlugin=jacoco "-Dsonar.coverage.jacoco.xmlReportPaths=$jacoco")
+          fi
+          "$RUNNER_TEMP/sonar-scanner-${SONAR_SCANNER_VERSION}-linux/bin/sonar-scanner" \
+            -Dsonar.projectKey="$key" \
+            -Dsonar.sources="$src" \
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.branch.name="$COMMIT_BRANCH" \
+            -Dsonar.projectVersion="$COMMIT_SHA" \
+            -Dsonar.scm.revision="$COMMIT_SHA" \
+            -Dsonar.python.coverage.reportPaths=../com.etendoerp.copilot/tests/coverage.xml \
+            "${extra[@]}"
+
+      - name: Compare coverage
+        id: compare
+        continue-on-error: true
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          BRANCH: ${{ env.COMMIT_BRANCH }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          REPORT_TASK: etendo_core/modules/${{ github.event.repository.name }}/.scannerwork/report-task.txt
+        run: python3 -I "etendo_core/modules/${REPO}/.github/scripts/module-tests/coverage-compare.py"
+
+  report:
+    name: Report
+    needs: [start, python, java, sonar]
+    if: always() && !cancelled() && needs.start.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Final status
+        env:
+          GH_TOKEN: ${{ secrets.ETENDOBOT_TOKEN || github.token }}
+          PYTHON: ${{ needs.python.result }}
+          BUILD: ${{ needs.java.outputs.build }}
+          SCHEMA: ${{ needs.java.outputs.schema }}
+          TESTS: ${{ needs.java.outputs.tests }}
+          HAS_TESTS: ${{ needs.java.outputs.has_tests }}
+          SONAR: ${{ needs.sonar.result }}
+          SCAN: ${{ needs.sonar.outputs.scan }}
+          COVERAGE: ${{ needs.sonar.outputs.coverage }}
+        run: |
+          state=failure
+          if [ "$BUILD" != "success" ]; then msg="Build Failed"
+          elif [ "$SCHEMA" != "success" ]; then msg="Failed Code and Schema Verification"
+          elif [ "$TESTS" = "failure" ]; then msg="Failed JUnit Tests"
+          elif [ "$PYTHON" != "success" ]; then msg="Failed Python Tests"
+          elif [ "$SONAR" != "success" ] || [ "$SCAN" != "success" ]; then msg="SonarQube Analysis Failed"
+          elif [ "$COVERAGE" = "failure" ]; then msg="Coverage Decreased"
+          else
+            state=success
+            if [ "$HAS_TESTS" = "true" ]; then msg="Successful Java and Python Tests execution."
+            else msg="Python Tests executed successfully. No Java Tests to Run."; fi
+          fi
+          echo "$state: $msg" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${COMMIT_SHA}" \
+            -f state="$state" -f context="$STATUS_CONTEXT" -f description="$msg" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" >/dev/null
+          [ "$state" = "success" ]
