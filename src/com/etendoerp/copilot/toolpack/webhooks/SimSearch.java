@@ -210,7 +210,7 @@ public class SimSearch extends BaseWebhookService {
 
     searchQuery.setNamedParameter("tableName", StringUtils.lowerCase(tableName));
     searchQuery.setNamedParameter("searchTerm", searchTerm);
-    searchQuery.setNamedParameter("minPct", minPct);
+    searchQuery.setNamedParameter("minPct", BigDecimal.valueOf(minPct));
     searchQuery.setMaxResult(qtyResults);
     var resultList = searchQuery.list();
     List<JSONObject> rows = new ArrayList<>(resultList.size());

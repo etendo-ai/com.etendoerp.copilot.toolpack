@@ -39,8 +39,9 @@ import org.openbravo.model.ad.datamodel.Table;
 import org.openbravo.test.base.TestConstants;
 
 /**
- * Unit tests for the package-private helpers of {@link SimSearch}. These exercise pure logic
- * branches (SQL builder, row mapper, identifier-column filter) without hitting the database.
+ * Tests for the search paths and package-private helpers of {@link SimSearch}.
+ *
+ * @covers com.etendoerp.copilot.toolpack.webhooks.SimSearch
  */
 public class SimSearchHelpersTest extends WeldBaseTest {
 
@@ -51,6 +52,7 @@ public class SimSearchHelpersTest extends WeldBaseTest {
   private static final String FULL_PERCENT = "100.0000%";
   private static final String MATCH_TYPE = "match_type";
   private static final String C_ORDER = "C_Order";
+  private static final String C_ORDER_LINE = "C_OrderLine";
   private static final String METER = "Meter";
 
   /**
@@ -142,6 +144,47 @@ public class SimSearchHelpersTest extends WeldBaseTest {
     assertEquals(C_ORDER, first.getString("name"));
     assertFalse(first.getBoolean(EXACT_MATCH));
     assertEquals(SimSearch.MATCH_NORMALIZED, first.getString(MATCH_TYPE));
+  }
+
+  @Test
+  public void fallbackSearchPromotesExactNameAndReportsWholeTextSimilarity() throws Exception {
+    JSONArray result = searchAdTablesThroughFallback(C_ORDER);
+
+    JSONObject exact = result.getJSONObject(0);
+    assertEquals(C_ORDER, exact.getString("name"));
+    assertEquals(FULL_PERCENT, exact.getString(TEXT_SIMILARITY_PERCENT));
+    assertEquals(SimSearch.MATCH_EXACT, exact.getString(MATCH_TYPE));
+    assertTrue(exact.getBoolean(EXACT_MATCH));
+
+    JSONObject contained = result.getJSONObject(1);
+    assertEquals(C_ORDER_LINE, contained.getString("name"));
+    assertEquals(SimSearch.MATCH_FUZZY, contained.getString(MATCH_TYPE));
+    assertFalse(contained.getBoolean(EXACT_MATCH));
+    String textPercent = contained.getString(TEXT_SIMILARITY_PERCENT);
+    assertTrue(new BigDecimal(textPercent.substring(0, textPercent.length() - 1))
+        .compareTo(BigDecimal.valueOf(100)) < 0);
+  }
+
+  @Test
+  public void fallbackSearchPromotesNormalizedNameAboveFuzzyName() throws Exception {
+    JSONArray result = searchAdTablesThroughFallback("C_Ordér");
+
+    JSONObject normalized = result.getJSONObject(0);
+    assertEquals(C_ORDER, normalized.getString("name"));
+    assertEquals(SimSearch.MATCH_NORMALIZED, normalized.getString(MATCH_TYPE));
+    assertFalse(normalized.getBoolean(EXACT_MATCH));
+    assertEquals(SimSearch.MATCH_FUZZY, result.getJSONObject(1).getString(MATCH_TYPE));
+  }
+
+  private static JSONArray searchAdTablesThroughFallback(String term) throws Exception {
+    OBContext.setOBContext(TestConstants.Users.ADMIN, TestConstants.Roles.SYS_ADMIN,
+        TestConstants.Clients.SYSTEM, TestConstants.Orgs.MAIN);
+    // Supply the two standard dictionary rows in reverse name order to exercise ranking.
+    String clause = " as p where p.name in ('Order', 'OrderLine')"
+        + " and etcotp_sim_search(:tableName, p.id, :searchTerm) > :minPct order by p.name desc";
+    JSONArray result = SimSearch.searchEntities(clause, term, 2, 0, Table.class, AD_TABLE);
+    assertEquals(2, result.length());
+    return result;
   }
 
   /** The Java twin used by the non-indexed path classifies like the SQL one. */
