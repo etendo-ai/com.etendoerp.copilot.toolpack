@@ -146,6 +146,15 @@ jobs:
           echo "has_tests=$has" >> "$GITHUB_OUTPUT"
           { echo '### Stack'; echo '```'; column -t -s $'\t' stack.tsv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('etendo_core/build.gradle', 'etendo_core/gradle/wrapper/gradle-wrapper.properties', 'etendo_core/modules/*/build.gradle') }}
+          restore-keys: gradle-${{ runner.os }}-
+
       - name: Tomcat
         run: |
           curl -fsSL "https://archive.apache.org/dist/tomcat/tomcat-9/v${TOMCAT_VERSION}/bin/apache-tomcat-${TOMCAT_VERSION}.tar.gz" | tar -xz -C "$RUNNER_TEMP"
