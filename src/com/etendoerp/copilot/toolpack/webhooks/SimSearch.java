@@ -87,6 +87,10 @@ public class SimSearch extends BaseWebhookService {
    * This method retrieves an array of items and entity name from the parameters,
    * performs a similarity search, and constructs a JSON response with the results.
    *
+   * <p>The optional {@code foldAccents} parameter read here is an internal opt-in used by Java callers
+   * (the OCR product search of {@code com.etendoerp.go}); it is intentionally not declared in the
+   * webhook definition or the OpenAPI request, so it is not part of the declared webhook contract.</p>
+   *
    * @param parameter
    *     A map of request parameters.
    * @param responseVars
@@ -118,6 +122,9 @@ public class SimSearch extends BaseWebhookService {
       minSimilarityPercent = "30";
     }
 
+    // Optional, off by default: see handleSimSearch(..., foldAccents).
+    boolean foldAccents = Boolean.parseBoolean(parameter.get("foldAccents"));
+
     try {
       JSONArray itemsArray = new JSONArray(itemsJson);
       JSONObject results = new JSONObject();
@@ -128,7 +135,8 @@ public class SimSearch extends BaseWebhookService {
         String label = "item_" + i;
 
         if (StringUtils.isNotBlank(searchTerm)) {
-          WSResult result = handleSimSearch(searchTerm, entityName, qtyResults, minSimilarityPercent);
+          WSResult result = handleSimSearch(searchTerm, entityName, qtyResults, minSimilarityPercent,
+              foldAccents);
           results.put(label, result.getJSONResponse());
         }
       }
@@ -158,6 +166,31 @@ public class SimSearch extends BaseWebhookService {
    *     If the entity class is not found.
    */
   public static WSResult handleSimSearch(String searchTerm, String entityName, int qtyResults, String minSimilarityPercent) throws JSONException, ClassNotFoundException {
+    return handleSimSearch(searchTerm, entityName, qtyResults, minSimilarityPercent, false);
+  }
+
+  /**
+   * Same as {@link #handleSimSearch(String, String, int, String)}, optionally folding accents.
+   *
+   * <p>With {@code foldAccents} the trigram comparison of the indexed path runs over
+   * {@link #foldedUpper accent-folded} texts ("Cérveza" scores like "Cerveza"). It is OPT-IN: the
+   * default (every existing caller) is the plain {@code upper(col)} comparison, which the existing
+   * {@code upper(col)} trigram indexes serve. Folded mode BYPASSES those indexes (the planner cannot
+   * use an index on {@code upper(col)} for {@code upper(translate(col, ...))}), so on a large table
+   * it needs a matching expression index first (not part of this change). The fallback path
+   * ({@code etcotp_sim_search}) never folds.</p>
+   *
+   * @param searchTerm term to search
+   * @param entityName entity to search
+   * @param qtyResults max amount of results
+   * @param minSimilarityPercent minimum similarity percent
+   * @param foldAccents whether to fold accents on both sides of the comparison
+   * @return the search results
+   * @throws JSONException if the JSON data cannot be processed
+   * @throws ClassNotFoundException if the entity class is not found
+   */
+  public static WSResult handleSimSearch(String searchTerm, String entityName, int qtyResults,
+      String minSimilarityPercent, boolean foldAccents) throws JSONException, ClassNotFoundException {
     WSResult wsResult = new WSResult();
     Set<Entity> readableEntities = OBContext.getOBContext().getEntityAccessChecker().getReadableEntities();
     Entity entity = readableEntities.stream().filter(e -> e.getName().equals(entityName)).findFirst().orElse(
@@ -171,7 +204,8 @@ public class SimSearch extends BaseWebhookService {
     JSONArray arrayResponse;
     List<String> idColumns = identifierColumns(entity);
     if (!idColumns.isEmpty()) {
-      arrayResponse = searchEntitiesIndexed(entity, idColumns, searchTerm, qtyResults, minPct);
+      arrayResponse = searchEntitiesIndexed(entity, idColumns, searchTerm, qtyResults, minPct,
+          foldAccents);
     } else {
       Class<? extends BaseOBObject> entityClass = Class.forName(entity.getClassName()).asSubclass(BaseOBObject.class);
       String whereOrderByClause = " as p where etcotp_sim_search(:tableName, p.id, :searchTerm) > :minPct "
@@ -292,6 +326,12 @@ public class SimSearch extends BaseWebhookService {
    */
   static JSONArray searchEntitiesIndexed(Entity entity, List<String> idColumns, String searchTerm,
       int qtyResults, int minSimPercent) throws JSONException {
+    return searchEntitiesIndexed(entity, idColumns, searchTerm, qtyResults, minSimPercent, false);
+  }
+
+  /** As above; {@code foldAccents} turns on {@link #foldedUpper} (opt-in, bypasses {@code upper(col)} indexes). */
+  static JSONArray searchEntitiesIndexed(Entity entity, List<String> idColumns, String searchTerm,
+      int qtyResults, int minSimPercent, boolean foldAccents) throws JSONException {
     Session session = OBDal.getInstance().getSession();
     String tableName = StringUtils.lowerCase(entity.getTableName());
     String pkColumn = tableName + "_id";
@@ -303,7 +343,7 @@ public class SimSearch extends BaseWebhookService {
       applyTrgmThresholds(session, minSimPercent);
     }
     String sql = buildIndexedSql(tableName, pkColumn, idColumns, entity.isClientEnabled(),
-        entity.isOrganizationEnabled(), entity.isActiveEnabled(), useOperators);
+        entity.isOrganizationEnabled(), entity.isActiveEnabled(), useOperators, foldAccents);
     NativeQuery<Object[]> query = bindIndexedParameters(session, sql, tableName, searchTerm,
         entity, minSimPercent, qtyResults);
     return mapIndexedRows(query.list());
@@ -321,11 +361,24 @@ public class SimSearch extends BaseWebhookService {
   }
 
   /**
+   * {@code upper(translate(expr, ACCENTED, UNACCENTED))}: the expression upper-cased once accented
+   * letters are folded ("ñ" is not folded). Only the two constants are inlined, never a caller's
+   * value, so the SQL stays injection-safe; {@code expr} is a column of the whitelisted identifier
+   * list or the bound {@code :term}.
+   */
+  static String foldedUpper(String expr) {
+    return "upper(translate(" + expr + ", '" + ACCENTED + "', '" + UNACCENTED + "'))";
+  }
+
+  /**
    * Builds the indexed similarity query.
    * <ul>
    *   <li>score (similarity_percent, the inclusion filter): {@code greatest(similarity,
-   *   word_similarity) * 100}, unchanged, so a name that contains the term still scores high
-   *   (ETP-3963) and callers' thresholds keep their meaning;</li>
+   *   word_similarity) * 100} over {@code upper(col)}, so a name that contains the term still scores
+   *   high (ETP-3963) and callers' thresholds keep their meaning. With the opt-in {@code foldAccents}
+   *   the same expressions run over the accent-folded texts ({@link #foldedUpper}: "Cérveza" scores
+   *   like "Cerveza"), prefilter included; that form BYPASSES the {@code upper(col)} trigram indexes, so
+   *   a large table would need an index on {@code upper(translate(col, ACCENTED, UNACCENTED))};</li>
    *   <li>match_rank (match_type): 2 when an identifier column equals the term ignoring case and
    *   whitespace, 1 when it equals it once accents are also ignored, 0 otherwise. Only equality
    *   tells "Meter" from "Cubic Meter": both have a score of 100, and trigram similarity also
@@ -336,21 +389,38 @@ public class SimSearch extends BaseWebhookService {
    */
   static String buildIndexedSql(String tableName, String pkColumn, List<String> idColumns,
       boolean hasClient, boolean hasOrg, boolean hasActive, boolean useOperators) {
+    return buildIndexedSql(tableName, pkColumn, idColumns, hasClient, hasOrg, hasActive,
+        useOperators, false);
+  }
+
+  /**
+   * As above; with {@code foldAccents} the score, whole-string score and operator prefilter compare
+   * {@link #foldedUpper accent-folded} texts. Off by default: the plain {@code upper(col)} form is what
+   * the existing trigram indexes serve; the folded form bypasses them.
+   */
+  static String buildIndexedSql(String tableName, String pkColumn, List<String> idColumns,
+      boolean hasClient, boolean hasOrg, boolean hasActive, boolean useOperators,
+      boolean foldAccents) {
     List<String> scoreParts = new ArrayList<>(idColumns.size() * 2);
     List<String> textSimParts = new ArrayList<>(idColumns.size());
     List<String> exactParts = new ArrayList<>(idColumns.size());
     List<String> normalizedParts = new ArrayList<>(idColumns.size());
     List<String> opPreds = new ArrayList<>(idColumns.size() * 2);
+    // Opt-in: accents are folded on both sides of every trigram comparison (score, whole-string
+    // score and the operator prefilter), so "Cérveza" scores like "Cerveza"; "ñ" stays. Otherwise
+    // the plain upper() form, which the existing upper(col) trigram indexes serve.
+    String foldedTerm = foldAccents ? foldedUpper(":term") : "upper(:term)";
     for (String col : idColumns) {
       String collapsed = "btrim(regexp_replace(t." + col + ", '\\s+', ' ', 'g'))";
-      scoreParts.add("similarity(upper(t." + col + "), upper(:term))");
-      scoreParts.add("word_similarity(upper(:term), upper(t." + col + "))");
-      textSimParts.add("similarity(upper(t." + col + "), upper(:term))");
+      String foldedCol = foldAccents ? foldedUpper("t." + col) : "upper(t." + col + ")";
+      scoreParts.add("similarity(" + foldedCol + ", " + foldedTerm + ")");
+      scoreParts.add("word_similarity(" + foldedTerm + ", " + foldedCol + ")");
+      textSimParts.add("similarity(" + foldedCol + ", " + foldedTerm + ")");
       exactParts.add("upper(" + collapsed + ") = upper(:termNorm)");
       normalizedParts.add("upper(translate(" + collapsed + ", '" + ACCENTED + "', '" + UNACCENTED
           + "')) = upper(:termFold)");
-      opPreds.add("upper(t." + col + ") % upper(:term)");
-      opPreds.add("upper(:term) <% upper(t." + col + ")");
+      opPreds.add(foldedCol + " % " + foldedTerm);
+      opPreds.add(foldedTerm + " <% " + foldedCol);
     }
     String scoreExpr = "greatest(" + String.join(", ", scoreParts) + ") * 100";
     String textSimExpr = "greatest(" + String.join(", ", textSimParts) + ") * 100";

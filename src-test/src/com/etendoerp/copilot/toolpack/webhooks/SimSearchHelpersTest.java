@@ -22,9 +22,12 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.codehaus.jettison.json.JSONArray;
 import org.codehaus.jettison.json.JSONObject;
@@ -54,6 +57,8 @@ public class SimSearchHelpersTest extends WeldBaseTest {
   private static final String C_ORDER = "C_Order";
   private static final String C_ORDER_LINE = "C_OrderLine";
   private static final String METER = "Meter";
+  private static final String FOLDED_NAME = SimSearch.foldedUpper("t.name");
+  private static final String FOLDED_TERM = SimSearch.foldedUpper(":term");
 
   /**
    * Covers all flag combinations of buildIndexedSql: single/multi column, client/org enabled
@@ -187,6 +192,133 @@ public class SimSearchHelpersTest extends WeldBaseTest {
     return result;
   }
 
+  /**
+   * ETP-6364: with the opt-in foldAccents, accents are folded on both sides of every score, so an accent-only difference scores
+   * as the unaccented text ("Cérveza" is "Cerveza", "Água" is "Agua") and passes the strict gate.
+   * The fold uses only the two constants of the match type, binds the term, and leaves "ñ" alone.
+   */
+  @Test
+  public void scoresFoldAccentsOnBothSidesAndKeepTheTermBound() {
+    String plain = SimSearch.buildIndexedSql("m_product", "m_product_id", Arrays.asList("name"),
+        false, false, true, true);
+    assertFalse("the default never folds (the upper(col) indexes keep serving it)",
+        plain.contains("translate(t.name") || plain.contains("translate(:term"));
+    assertTrue(plain.contains("upper(t.name) % upper(:term)"));
+    String sql = SimSearch.buildIndexedSql("m_product", "m_product_id", Arrays.asList("name"),
+        false, false, true, true, true);
+    assertFalse("no unfolded trigram comparison may remain",
+        sql.contains("similarity(upper(t.name)") || sql.contains("upper(:term) <%")
+            || sql.contains("upper(t.name) %"));
+    assertEquals(SimSearch.foldedUpper("t.name").replace("t.name", ":term"), FOLDED_TERM);
+    assertTrue(FOLDED_TERM.contains("translate(:term, '" + SimSearch.ACCENTED + "', '"
+        + SimSearch.UNACCENTED + "')"));
+    assertFalse("n-tilde stays a different letter", SimSearch.ACCENTED.contains("ñ"));
+    assertTrue(sql.contains("> :minPct"));
+  }
+
+  /**
+   * Repro (ETP-6364): the term "C_Órder" differs from the table name "C_Order" only by an accent.
+   * Before the fold its whole-string and containment scores were below 100 and under the 50 gate;
+   * now it scores 100 on both, ranks "normalized" first, and passes the strict gate.
+   */
+  @Test
+  public void accentOnlyDifferenceScoresAsTheUnaccentedText() throws Exception {
+    JSONObject first = searchAdTable("C_Órder", true).getJSONObject(0);
+    assertEquals(C_ORDER, first.getString("name"));
+    assertEquals(FULL_PERCENT, first.getString(SIMILARITY_PERCENT));
+    assertEquals(FULL_PERCENT, first.getString(TEXT_SIMILARITY_PERCENT));
+    assertEquals(SimSearch.MATCH_NORMALIZED, first.getString(MATCH_TYPE));
+    assertFalse(first.getBoolean(EXACT_MATCH));
+  }
+
+  /** Repro (ETP-6364): the strict {@code > 50} gate no longer drops an accent-only difference. */
+  @Test
+  public void accentOnlyDifferencePassesTheStrictGate() throws Exception {
+    OBContext.setOBContext(TestConstants.Users.ADMIN, TestConstants.Roles.SYS_ADMIN,
+        TestConstants.Clients.SYSTEM, TestConstants.Orgs.MAIN);
+    Entity entity = ModelProvider.getInstance().getEntity("ADTable");
+    List<String> names = new ArrayList<>();
+    JSONArray result = SimSearch.searchEntitiesIndexed(entity, SimSearch.identifierColumns(entity),
+        "C_Órder", 10, 50, true);
+    for (int i = 0; i < result.length(); i++) {
+      names.add(result.getJSONObject(i).getString("name"));
+    }
+    assertTrue(names.toString(), names.contains(C_ORDER));
+  }
+
+  /**
+   * ETP-6364: the default SQL (no flag) is the exact pre-change plain {@code upper(col)} form, with
+   * and without the explicit {@code false}; one column and several columns.
+   */
+  @Test
+  public void defaultSqlIsTheUnchangedPlainUpperForm() {
+    for (List<String> columns : Arrays.asList(Arrays.asList("name"), Arrays.asList("name", "value"))) {
+      String implicit = SimSearch.buildIndexedSql("m_product", "m_product_id", columns, true, true,
+          true, true);
+      String explicit = SimSearch.buildIndexedSql("m_product", "m_product_id", columns, true, true,
+          true, true, false);
+      assertEquals(implicit, explicit);
+      for (String col : columns) {
+        assertTrue(implicit.contains("similarity(upper(t." + col + "), upper(:term))"));
+        assertTrue(implicit.contains("word_similarity(upper(:term), upper(t." + col + "))"));
+        assertTrue(implicit.contains("upper(t." + col + ") % upper(:term)"));
+        assertTrue(implicit.contains("upper(:term) <% upper(t." + col + ")"));
+      }
+      assertTrue(implicit.contains("greatest(similarity(upper(t.name), upper(:term)), "
+          + "word_similarity(upper(:term), upper(t.name))"));
+      String folded = SimSearch.buildIndexedSql("m_product", "m_product_id", columns, true, true,
+          true, true, true);
+      assertFalse("the flag changes the SQL", implicit.equals(folded));
+      assertTrue(folded.contains(SimSearch.foldedUpper("t.name")));
+    }
+    // without operators the prefilter is absent in both forms; the flag still only folds the scores
+    assertFalse(SimSearch.buildIndexedSql("m_product", "m_product_id", Arrays.asList("name"), true,
+        true, true, false, true).contains(" % "));
+  }
+
+  private static String webhookAnswer(String foldAccentsParam) {
+    OBContext.setOBContext(TestConstants.Users.ADMIN, TestConstants.Roles.SYS_ADMIN,
+        TestConstants.Clients.SYSTEM, TestConstants.Orgs.MAIN);
+    Map<String, String> params = new HashMap<>();
+    params.put("items", "[\"C_Órder\"]");
+    params.put("entityName", "ADTable");
+    params.put("qtyResults", "10");
+    params.put("minSimPercent", "50");
+    if (foldAccentsParam != null) {
+      params.put("foldAccents", foldAccentsParam);
+    }
+    Map<String, String> response = new HashMap<>();
+    new SimSearch().get(params, response);
+    assertFalse(response.toString(), response.containsKey("error"));
+    return response.toString();
+  }
+
+  /** ETP-6364: the webhook parameter {@code foldAccents} is opt-in: absent, "false" and garbage do not fold. */
+  @Test
+  public void webhookFoldAccentsParameterIsOptIn() {
+    assertTrue(webhookAnswer("true").contains(C_ORDER));
+    assertTrue(webhookAnswer("TRUE").contains(C_ORDER));
+    assertFalse("absent: no folding", webhookAnswer(null).contains("\"" + C_ORDER + "\""));
+    assertFalse("false: no folding", webhookAnswer("false").contains("\"" + C_ORDER + "\""));
+    assertFalse("garbage: no folding", webhookAnswer("yes").contains("\"" + C_ORDER + "\""));
+  }
+
+  /** ETP-6364: the search without the flag (every existing caller) never folds: an accent-only difference stays under the gate. */
+  @Test
+  public void searchWithoutTheFlagDoesNotFoldAccents() throws Exception {
+    OBContext.setOBContext(TestConstants.Users.ADMIN, TestConstants.Roles.SYS_ADMIN,
+        TestConstants.Clients.SYSTEM, TestConstants.Orgs.MAIN);
+    Entity entity = ModelProvider.getInstance().getEntity("ADTable");
+    List<String> columns = SimSearch.identifierColumns(entity);
+    for (JSONArray result : Arrays.asList(
+        SimSearch.searchEntitiesIndexed(entity, columns, "C_Órder", 10, 50),
+        SimSearch.searchEntitiesIndexed(entity, columns, "C_Órder", 10, 50, false))) {
+      for (int i = 0; i < result.length(); i++) {
+        assertFalse(result.toString(), C_ORDER.equals(result.getJSONObject(i).getString("name")));
+      }
+    }
+  }
+
   /** The Java twin used by the non-indexed path classifies like the SQL one. */
   @Test
   public void matchTypeClassifiesExactNormalizedAndFuzzy() {
@@ -200,10 +332,14 @@ public class SimSearchHelpersTest extends WeldBaseTest {
   }
 
   private static JSONArray searchAdTable(String term) throws Exception {
+    return searchAdTable(term, false);
+  }
+
+  private static JSONArray searchAdTable(String term, boolean foldAccents) throws Exception {
     OBContext.setOBContext(TestConstants.Users.ADMIN, TestConstants.Roles.SYS_ADMIN,
         TestConstants.Clients.SYSTEM, TestConstants.Orgs.MAIN);
     Entity entity = ModelProvider.getInstance().getEntity("ADTable");
-    JSONArray result = SimSearch.searchEntitiesIndexed(entity, SimSearch.identifierColumns(entity), term, 10, 0);
+    JSONArray result = SimSearch.searchEntitiesIndexed(entity, SimSearch.identifierColumns(entity), term, 10, 0, foldAccents);
     assertTrue(result.length() > 0);
     return result;
   }
